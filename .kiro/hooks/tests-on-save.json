@@ -5,7 +5,7 @@
       "name": "Run the tests when Python changes",
       "trigger": "PostFileSave",
       "matcher": "\\.py$",
-      "action": { "type": "command", "command": "python3 -m pytest -q" }
+      "action": { "type": "command", "command": ".venv/bin/python -m pytest -q" }
     }
   ]
 }
