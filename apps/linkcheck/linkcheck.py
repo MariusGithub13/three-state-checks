@@ -202,13 +202,34 @@ class _HostState:
             return _pinned_fetch(url, self_hosts=self._self_hosts, own_port=self._own_port)
         return _fetch(url, url_guard=self._url_guard)
 
+    def _is_self_host_url(self, url: str) -> bool:
+        """Return True when *url* targets a self-host on the correct port."""
+        if not self._self_hosts:
+            return False
+        try:
+            parsed = urllib.parse.urlparse(url)
+        except Exception:
+            return False
+        hostname = parsed.hostname
+        if hostname not in self._self_hosts:
+            return False
+        if self._own_port is None:
+            return False
+        scheme = (parsed.scheme or "").lower()
+        scheme_default = 443 if scheme == "https" else 80
+        url_port = parsed.port
+        if url_port is None or url_port == scheme_default:
+            return True
+        return url_port == self._own_port
+
     def control_verdict(self, sample_url: str) -> ControlVerdict:
         """Return the cached (or freshly computed) control verdict for this host."""
         if self._control_verdict is not None:
             return self._control_verdict
         nonsense = _nonsense_url(sample_url)
         # Apply the guard to the nonsense URL before fetching it.
-        if self._url_guard is not None:
+        # Skip the guard for self-host URLs (D14): same bypass logic as check_url.
+        if self._url_guard is not None and not self._is_self_host_url(nonsense):
             reason = self._url_guard(nonsense)
             if reason is not None:
                 self._control_verdict = ControlVerdict.INCONCLUSIVE
@@ -280,9 +301,44 @@ def make_check_fn(
         The port the demo server listens on, used with *self_hosts*.
     """
 
+    def _is_self_host_url(url: str) -> bool:
+        """Return True if *url* targets a self-host on the correct port.
+
+        A URL whose hostname is in *self_hosts* and whose port is either
+        absent, the scheme default (80 for http, 443 for https), or equal
+        to *own_port* skips the DNS guard and uses the self-host bypass path.
+        Any URL with the self-host name on a different port stays refused.
+        """
+        if not self_hosts:
+            return False
+        try:
+            parsed = urllib.parse.urlparse(url)
+        except Exception:
+            return False
+        hostname = parsed.hostname
+        if hostname not in self_hosts:
+            return False
+        if own_port is None:
+            return False
+        scheme = (parsed.scheme or "").lower()
+        scheme_default = 443 if scheme == "https" else 80
+        url_port = parsed.port  # None when absent
+        if url_port is None or url_port == scheme_default:
+            # No explicit port or the scheme default: allow bypass.
+            return True
+        # Explicit non-default port: only allow if it matches own_port.
+        return url_port == own_port
+
     def check_url(url: str) -> Item:
-        # Apply the SSRF guard before any network contact.
-        if url_guard is not None:
+        # D14: self-host bypass must run before the DNS guard so that a
+        # self-host whose public IP is in DEMO_BLOCKED_IPS is not refused.
+        # Only skip the guard when the port is the scheme default (or
+        # absent) or matches own_port; any other port stays refused.
+        skip_guard = _is_self_host_url(url)
+
+        # Apply the SSRF guard before any network contact (skipped for
+        # validated self-host URLs).
+        if url_guard is not None and not skip_guard:
             reason = url_guard(url)
             if reason is not None:
                 return Item(

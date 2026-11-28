@@ -704,3 +704,80 @@ class TestSelfHosts:
         assert status == 200
         body_text = body.decode("utf-8", errors="replace")
         assert "demo.example.com" in body_text
+
+
+# ------------------------------------------------------------------
+# Task 10: regression test for self-host bypass before address guard
+# ------------------------------------------------------------------
+
+
+class TestSelfHostBypassBeforeAddressGuard:
+    """Regression test for the bug found on 28.11.
+
+    Before the fix, check_url_allowed ran BEFORE the D14 self-host bypass
+    in make_check_fn (and in _HostState.control_verdict).  When the
+    self-host's public IP appeared in DEMO_BLOCKED_IPS, the guard fired
+    first and returned "address not allowed", instead of routing the
+    request to 127.0.0.1 and discovering the CONTROL reason.
+
+    The fix: a URL whose hostname is in self_hosts with the correct port
+    (or no explicit port) skips the DNS guard entirely and uses the
+    self-host bypass path.  The result must be COULD NOT VERIFY with the
+    reason "host answers 200 to nonsense", not "address not allowed".
+    """
+
+    def test_self_host_blocked_ip_gives_control_cnv_not_guard_refusal(
+        self, demo_server_port
+    ):
+        """Live-server bug: self-host IP in DEMO_BLOCKED_IPS -> control CNV, not 'address not allowed'.
+
+        Setup:
+        - demo.example.com is a self-host (DEMO_SELF_HOSTS).
+        - getaddrinfo for demo.example.com returns 1.2.3.4.
+        - 1.2.3.4 is in DEMO_BLOCKED_IPS.
+        - The demo server itself answers 200 to every path, including nonsense.
+
+        Expected: COULD NOT VERIFY with reason "host answers 200 to nonsense"
+        (the control probe fires via 127.0.0.1 and finds the host
+        untrustworthy), never "address not allowed".
+        """
+        import demo.server as server_mod
+        from demo.limits import RateLimiter
+        from demo.server import _run_linkcheck
+
+        self_host = "demo.example.com"
+        blocked_ip = "1.2.3.4"
+        # The URL has no explicit port so the scheme default applies;
+        # the self-host bypass must trigger before the guard.
+        url = f"http://{self_host}/any-page"
+
+        # Mock getaddrinfo so demo.example.com resolves to the blocked IP.
+        # No real DNS is used.
+        def mock_getaddrinfo(host, port, *args, **kwargs):
+            if host == self_host:
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (blocked_ip, port or 80))]
+            # Allow 127.0.0.1 through for the actual self-host connection.
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (host, port or 80))]
+
+        old_limiter = server_mod._RATE_LIMITER
+        server_mod._RATE_LIMITER = RateLimiter(max_runs=20, window_seconds=3600)
+        try:
+            with patch.dict(
+                os.environ,
+                {"DEMO_SELF_HOSTS": self_host, "DEMO_BLOCKED_IPS": blocked_ip},
+            ):
+                with patch("socket.getaddrinfo", side_effect=mock_getaddrinfo):
+                    report_text, code = _run_linkcheck([url], own_port=demo_server_port)
+        finally:
+            server_mod._RATE_LIMITER = old_limiter
+
+        # Must be COULD NOT VERIFY (exit code 2), not OK (0) or PROBLEM (1).
+        assert code == 2, f"Expected exit code 2, got {code}. Report:\n{report_text}"
+
+        # The reason must be the control reason, not the guard refusal.
+        assert "address not allowed" not in report_text, (
+            "Guard fired before self-host bypass. Report:\n" + report_text
+        )
+        assert "nonsense" in report_text.lower() or "200" in report_text, (
+            "Expected control-probe reason in report. Report:\n" + report_text
+        )

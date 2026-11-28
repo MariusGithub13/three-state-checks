@@ -161,15 +161,22 @@ def _fetch_one(
     if self_hosts and hostname in self_hosts:
         if own_port is None:
             raise PinnedFetchError("self-host bypass: own_port not configured")
-        # Refuse if the URL targets the self-host name on a different port.
-        # This closes the attack where an adversary crafts a URL like
-        # https://self-host-name:22/... to reach internal services.
-        if port != own_port:
+        # A URL with no explicit port or the scheme default port is treated
+        # as targeting the self-host: route to 127.0.0.1:own_port.
+        # Any URL that explicitly names a different port is refused (closes
+        # the attack where an adversary crafts https://self-host:22/...).
+        scheme_default = 443 if scheme == "https" else 80
+        if parsed.port is None or parsed.port == scheme_default:
+            # No explicit non-default port: use own_port.
+            target_port = own_port
+        elif port == own_port:
+            target_port = own_port
+        else:
             raise PinnedFetchError(
                 f"self-host name used with wrong port {port} (own port is {own_port})"
             )
         try:
-            conn = _connect_http("127.0.0.1", own_port, REQUEST_TIMEOUT)
+            conn = _connect_http("127.0.0.1", target_port, REQUEST_TIMEOUT)
             conn.request("GET", path, headers=headers)
             resp = conn.getresponse()
             status = resp.status
