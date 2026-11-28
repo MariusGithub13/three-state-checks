@@ -178,7 +178,8 @@ _PAGE_TEMPLATE = """\
 <p><a href="{github_url}">Source on GitHub</a></p>
 <p class="note">
   This page runs <strong>linkcheck</strong> and <strong>pdfcheck</strong>
-  in the browser. No data is kept. Uploaded PDFs are deleted immediately
+  on our server and shows their report exactly as the command line prints it.
+  No data is kept. Uploaded PDFs are deleted immediately
   after the check ends.
 </p>
 
