@@ -57,8 +57,26 @@ class _Response:
 _ERROR_RESPONSE = _Response(status=0, body_length=0, is_error=True)
 
 
-def _fetch(url: str, timeout: float = REQUEST_TIMEOUT) -> _Response:
+class _GuardedDenied(Exception):
+    """Raised by the redirect handler when a redirect target is denied by the guard."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+def _fetch(
+    url: str,
+    timeout: float = REQUEST_TIMEOUT,
+    url_guard: Callable[[str], str | None] | None = None,
+) -> _Response:
     """Fetch *url*, following up to MAX_REDIRECTS redirects.
+
+    Parameters
+    ----------
+    url_guard:
+        Optional guard applied to every redirect target before following it.
+        If it returns a non-None reason, the fetch stops with _ERROR_RESPONSE.
 
     Returns a _Response. Never raises; network errors become _ERROR_RESPONSE.
     """
@@ -66,7 +84,6 @@ def _fetch(url: str, timeout: float = REQUEST_TIMEOUT) -> _Response:
     # urllib follows redirects automatically; cap at MAX_REDIRECTS by
     # temporarily replacing the redirect handler.
     redirect_count = [0]
-    original_handler = urllib.request.HTTPRedirectHandler
 
     class _LimitedRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
@@ -75,6 +92,10 @@ def _fetch(url: str, timeout: float = REQUEST_TIMEOUT) -> _Response:
                 raise urllib.error.HTTPError(
                     newurl, code, f"Too many redirects (>{MAX_REDIRECTS})", headers, fp
                 )
+            if url_guard is not None:
+                reason = url_guard(newurl)
+                if reason is not None:
+                    raise _GuardedDenied(reason)
             return super().redirect_request(req, fp, code, msg, headers, newurl)
 
     opener = urllib.request.build_opener(_LimitedRedirect)
@@ -86,6 +107,8 @@ def _fetch(url: str, timeout: float = REQUEST_TIMEOUT) -> _Response:
                 body_length=len(body),
                 final_url=resp.url,
             )
+    except _GuardedDenied:
+        return _ERROR_RESPONSE
     except urllib.error.HTTPError as exc:
         # If we raised the error ourselves due to too many redirects,
         # treat it as a network-level failure (COULD_NOT_VERIFY), not a
@@ -126,10 +149,11 @@ def _host(url: str) -> str:
 class _HostState:
     """Tracks the control verdict and last-request time for one host."""
 
-    def __init__(self) -> None:
+    def __init__(self, url_guard: Callable[[str], str | None] | None = None) -> None:
         self._control_verdict: ControlVerdict | None = None
         self._control_response: _Response | None = None
         self._last_request_time: float = 0.0
+        self._url_guard = url_guard
 
     def _polite_wait(self) -> None:
         elapsed = time.monotonic() - self._last_request_time
@@ -140,15 +164,21 @@ class _HostState:
     def fetch(self, url: str) -> _Response:
         """Fetch *url*, honouring the polite delay for this host."""
         self._polite_wait()
-        return _fetch(url)
+        return _fetch(url, url_guard=self._url_guard)
 
     def control_verdict(self, sample_url: str) -> ControlVerdict:
         """Return the cached (or freshly computed) control verdict for this host."""
         if self._control_verdict is not None:
             return self._control_verdict
         nonsense = _nonsense_url(sample_url)
+        # Apply the guard to the nonsense URL before fetching it.
+        if self._url_guard is not None:
+            reason = self._url_guard(nonsense)
+            if reason is not None:
+                self._control_verdict = ControlVerdict.INCONCLUSIVE
+                return self._control_verdict
         self._polite_wait()
-        control_resp = _fetch(nonsense)
+        control_resp = _fetch(nonsense, url_guard=self._url_guard)
         # We pass a fake "real" probe that always looks like a 200 OK; the
         # control.evaluate function only looks at the control probe to decide
         # trustworthiness.
@@ -184,13 +214,37 @@ def parse_urls(path: str) -> list[str]:
 
 def make_check_fn(
     host_states: dict[str, _HostState],
+    url_guard: Callable[[str], str | None] | None = None,
 ) -> Callable[[str], Item]:
-    """Return a check_fn that closes over *host_states* for caching."""
+    """Return a check_fn that closes over *host_states* for caching.
+
+    Parameters
+    ----------
+    host_states:
+        Shared per-host state cache.
+    url_guard:
+        Optional callable that receives a URL and returns a refusal reason
+        string if the URL must not be contacted, or None if it is allowed.
+        When provided, it is called before the control probe, before the
+        real fetch, and would be called on any redirect target if redirect
+        logic is extended in future.  A refused URL is returned as
+        COULD_NOT_VERIFY with the guard's reason.
+    """
 
     def check_url(url: str) -> Item:
+        # Apply the SSRF guard before any network contact.
+        if url_guard is not None:
+            reason = url_guard(url)
+            if reason is not None:
+                return Item(
+                    id=url,
+                    state=State.COULD_NOT_VERIFY,
+                    detail=reason,
+                )
+
         h = _host(url)
         if h not in host_states:
-            host_states[h] = _HostState()
+            host_states[h] = _HostState(url_guard=url_guard)
         state = host_states[h]
 
         # Ensure we have a control verdict before fetching the real URL.
