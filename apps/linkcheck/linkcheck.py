@@ -124,6 +124,25 @@ def _fetch(
         return _ERROR_RESPONSE
 
 
+def _pinned_fetch(url: str) -> _Response:
+    """Fetch *url* using the DNS-pinning guarded fetch (D11).
+
+    Resolves once per hop, checks addresses, connects to the pinned IP.
+    Never raises; network/guard errors become _ERROR_RESPONSE.
+    """
+    try:
+        from demo.pinned_fetch import pinned_fetch, PinnedFetchError
+
+        resp = pinned_fetch(url)
+        return _Response(
+            status=resp.status,
+            body_length=resp.body_length,
+            final_url=resp.final_url,
+        )
+    except Exception:  # noqa: BLE001
+        return _ERROR_RESPONSE
+
+
 def _nonsense_url(base_url: str) -> str:
     """Return a URL on the same host with a random 24+ character path."""
     parsed = urllib.parse.urlparse(base_url)
@@ -154,6 +173,8 @@ class _HostState:
         self._control_response: _Response | None = None
         self._last_request_time: float = 0.0
         self._url_guard = url_guard
+        # When a guard is active, use pinned fetch (D11) instead of plain urllib.
+        self._use_pinned = url_guard is not None
 
     def _polite_wait(self) -> None:
         elapsed = time.monotonic() - self._last_request_time
@@ -164,6 +185,8 @@ class _HostState:
     def fetch(self, url: str) -> _Response:
         """Fetch *url*, honouring the polite delay for this host."""
         self._polite_wait()
+        if self._use_pinned:
+            return _pinned_fetch(url)
         return _fetch(url, url_guard=self._url_guard)
 
     def control_verdict(self, sample_url: str) -> ControlVerdict:
@@ -178,7 +201,10 @@ class _HostState:
                 self._control_verdict = ControlVerdict.INCONCLUSIVE
                 return self._control_verdict
         self._polite_wait()
-        control_resp = _fetch(nonsense, url_guard=self._url_guard)
+        if self._use_pinned:
+            control_resp = _pinned_fetch(nonsense)
+        else:
+            control_resp = _fetch(nonsense, url_guard=self._url_guard)
         # We pass a fake "real" probe that always looks like a 200 OK; the
         # control.evaluate function only looks at the control probe to decide
         # trustworthiness.
