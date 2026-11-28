@@ -36,7 +36,7 @@ The test suite runs offline: the link checker is tested against local test serve
 
 ## How it was built
 
-Built with Kiro (CLI) from the specs in `.kiro/specs/` (one for the core, one for each app), the steering files in `.kiro/steering/`, and the hook in `.kiro/hooks/`. Kiro wrote the code and the tests; a human wrote the specs and reviewed each change.
+Built with Kiro (CLI) from the specs in `.kiro/specs/` (one for the core, one for each app), the steering files in `.kiro/steering/`, and the hook in `.kiro/hooks/`. Kiro wrote the code and the tests; a human wrote the specs and reviewed each change. The full story, run by run, including what the tests caught and how review findings went back into the specs: [KIRO.md](KIRO.md). Hosted demo: https://threestate.devaland.com
 
 ## License
 
