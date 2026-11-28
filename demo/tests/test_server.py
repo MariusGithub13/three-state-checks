@@ -28,8 +28,11 @@ from demo.server import (
     DemoHandler,
     _error_page,
     _extract_verdict,
+    _is_trusted_proxy,
+    _load_trusted_proxies,
     _render_page,
     _render_results,
+    _client_ip,
     make_server,
 )
 
@@ -422,3 +425,148 @@ class TestServerProperties:
             assert 'class="verdict-ok"' not in body_text, (
                 f"Got OK verdict for input with no valid http URLs: {text[:100]!r}"
             )
+
+
+# ------------------------------------------------------------------
+# Task 8: DEMO_TRUSTED_PROXIES / _client_ip tests (D13)
+# ------------------------------------------------------------------
+
+class _FakeHandler:
+    """Minimal stand-in for DemoHandler used by _client_ip unit tests."""
+
+    def __init__(self, peer_ip: str, xff: str | None = None):
+        self.client_address = (peer_ip, 12345)
+        self.headers: dict[str, str] = {}
+        if xff is not None:
+            self.headers["X-Forwarded-For"] = xff
+
+    def get(self, key: str, default: str = "") -> str:  # match headers.get API
+        return self.headers.get(key, default)
+
+
+# Patch headers to support the .get() call in _client_ip.
+class _Headers(dict):
+    pass
+
+
+def _make_handler(peer_ip: str, xff: str | None = None) -> _FakeHandler:
+    h = _FakeHandler.__new__(_FakeHandler)
+    h.client_address = (peer_ip, 12345)
+    headers = _Headers()
+    if xff is not None:
+        headers["X-Forwarded-For"] = xff
+    h.headers = headers
+    return h
+
+
+class TestTrustedProxies:
+    """Unit tests for _load_trusted_proxies, _is_trusted_proxy, and _client_ip."""
+
+    # --- _load_trusted_proxies ---
+
+    def test_default_is_loopback(self, monkeypatch):
+        monkeypatch.delenv("DEMO_TRUSTED_PROXIES", raising=False)
+        nets = _load_trusted_proxies()
+        assert len(nets) == 1
+        import ipaddress
+        assert ipaddress.ip_address("127.0.0.1") in nets[0]
+
+    def test_single_ip(self, monkeypatch):
+        monkeypatch.setenv("DEMO_TRUSTED_PROXIES", "10.0.0.1")
+        nets = _load_trusted_proxies()
+        import ipaddress
+        assert any(ipaddress.ip_address("10.0.0.1") in n for n in nets)
+
+    def test_cidr_range(self, monkeypatch):
+        monkeypatch.setenv("DEMO_TRUSTED_PROXIES", "10.0.0.0/8")
+        nets = _load_trusted_proxies()
+        import ipaddress
+        assert any(ipaddress.ip_address("10.1.2.3") in n for n in nets)
+        assert not any(ipaddress.ip_address("192.168.1.1") in n for n in nets)
+
+    def test_multiple_entries(self, monkeypatch):
+        monkeypatch.setenv("DEMO_TRUSTED_PROXIES", "10.0.0.1,192.168.0.0/16")
+        nets = _load_trusted_proxies()
+        import ipaddress
+        assert any(ipaddress.ip_address("10.0.0.1") in n for n in nets)
+        assert any(ipaddress.ip_address("192.168.5.5") in n for n in nets)
+
+    def test_malformed_entry_is_ignored(self, monkeypatch):
+        monkeypatch.setenv("DEMO_TRUSTED_PROXIES", "not-an-ip,127.0.0.1")
+        nets = _load_trusted_proxies()
+        import ipaddress
+        assert any(ipaddress.ip_address("127.0.0.1") in n for n in nets)
+
+    # --- _is_trusted_proxy ---
+
+    def test_trusted_loopback(self, monkeypatch):
+        """127.0.0.1 is trusted by default."""
+        monkeypatch.delenv("DEMO_TRUSTED_PROXIES", raising=False)
+        import demo.server as srv
+        old = srv._TRUSTED_PROXY_NETWORKS
+        srv._TRUSTED_PROXY_NETWORKS = _load_trusted_proxies()
+        try:
+            assert _is_trusted_proxy("127.0.0.1")
+        finally:
+            srv._TRUSTED_PROXY_NETWORKS = old
+
+    def test_untrusted_public_ip(self, monkeypatch):
+        """A public IP is not trusted when only loopback is configured."""
+        monkeypatch.delenv("DEMO_TRUSTED_PROXIES", raising=False)
+        import demo.server as srv
+        old = srv._TRUSTED_PROXY_NETWORKS
+        srv._TRUSTED_PROXY_NETWORKS = _load_trusted_proxies()
+        try:
+            assert not _is_trusted_proxy("1.2.3.4")
+        finally:
+            srv._TRUSTED_PROXY_NETWORKS = old
+
+    # --- _client_ip: the three cases ---
+
+    def test_trusted_peer_with_xff_uses_last_entry(self, monkeypatch):
+        """Case 1: trusted peer + XFF header -> last XFF entry is the client IP."""
+        import demo.server as srv
+        import ipaddress
+        old = srv._TRUSTED_PROXY_NETWORKS
+        srv._TRUSTED_PROXY_NETWORKS = [ipaddress.ip_network("127.0.0.1/32")]
+        try:
+            handler = _make_handler("127.0.0.1", xff="203.0.113.10, 10.0.0.1")
+            assert _client_ip(handler) == "10.0.0.1"
+        finally:
+            srv._TRUSTED_PROXY_NETWORKS = old
+
+    def test_trusted_peer_without_xff_uses_peer(self, monkeypatch):
+        """Trusted peer but no XFF header -> fall back to peer address."""
+        import demo.server as srv
+        import ipaddress
+        old = srv._TRUSTED_PROXY_NETWORKS
+        srv._TRUSTED_PROXY_NETWORKS = [ipaddress.ip_network("127.0.0.1/32")]
+        try:
+            handler = _make_handler("127.0.0.1")
+            assert _client_ip(handler) == "127.0.0.1"
+        finally:
+            srv._TRUSTED_PROXY_NETWORKS = old
+
+    def test_untrusted_peer_with_xff_ignores_xff(self, monkeypatch):
+        """Case 3: untrusted peer + XFF present -> peer address used, XFF ignored."""
+        import demo.server as srv
+        import ipaddress
+        old = srv._TRUSTED_PROXY_NETWORKS
+        srv._TRUSTED_PROXY_NETWORKS = [ipaddress.ip_network("127.0.0.1/32")]
+        try:
+            handler = _make_handler("5.6.7.8", xff="203.0.113.99, 10.0.0.1")
+            assert _client_ip(handler) == "5.6.7.8"
+        finally:
+            srv._TRUSTED_PROXY_NETWORKS = old
+
+    def test_trusted_cidr_peer_uses_last_xff(self, monkeypatch):
+        """A trusted CIDR proxy also triggers XFF handling."""
+        import demo.server as srv
+        import ipaddress
+        old = srv._TRUSTED_PROXY_NETWORKS
+        srv._TRUSTED_PROXY_NETWORKS = [ipaddress.ip_network("10.0.0.0/8")]
+        try:
+            handler = _make_handler("10.5.5.5", xff="203.0.113.1, 172.16.0.1")
+            assert _client_ip(handler) == "172.16.0.1"
+        finally:
+            srv._TRUSTED_PROXY_NETWORKS = old

@@ -20,7 +20,8 @@ Security
 - PDF upload: max 5 MB, must start with %PDF-, term 1-100 chars (D6).
   Temp file is always deleted after the check.
 - Rate limit: 20 runs per IP per hour (D7). X-Forwarded-For trusted
-  only from 127.0.0.1 (local reverse proxy).
+  only when the direct peer matches DEMO_TRUSTED_PROXIES (default 127.0.0.1).
+  When trusted, the client IP is the last entry in X-Forwarded-For (D13).
 - All output HTML-escaped before display.
 """
 
@@ -28,6 +29,7 @@ from __future__ import annotations
 
 import html
 import io
+import ipaddress
 import os
 import tempfile
 import threading
@@ -249,22 +251,62 @@ def _error_page(message: str) -> bytes:
 
 
 # ------------------------------------------------------------------
-# IP helpers (D7)
+# IP helpers (D7, D13)
 # ------------------------------------------------------------------
 
-_PROXY_ADDRESSES = frozenset({"127.0.0.1", "::1"})
+def _load_trusted_proxies() -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+    """Parse DEMO_TRUSTED_PROXIES into a list of networks.
+
+    The env var is a comma-separated list of IPs or CIDR ranges.
+    Default: 127.0.0.1 (loopback only).
+    """
+    raw = os.environ.get("DEMO_TRUSTED_PROXIES", "127.0.0.1")
+    networks: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    for entry in raw.split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        try:
+            networks.append(ipaddress.ip_network(entry, strict=False))
+        except ValueError:
+            pass  # ignore malformed entries
+    return networks
+
+
+def _is_trusted_proxy(peer_ip: str) -> bool:
+    """Return True if *peer_ip* is in the trusted proxy list."""
+    try:
+        addr = ipaddress.ip_address(peer_ip)
+    except ValueError:
+        return False
+    for net in _TRUSTED_PROXY_NETWORKS:
+        if addr in net:
+            return True
+    return False
+
+
+# Loaded once at import time; tests may patch _TRUSTED_PROXY_NETWORKS directly.
+_TRUSTED_PROXY_NETWORKS = _load_trusted_proxies()
 
 
 def _client_ip(handler: "DemoHandler") -> str:
-    """Return the client IP, honouring X-Forwarded-For from local proxies."""
+    """Return the client IP, honouring X-Forwarded-For from trusted proxies (D13).
+
+    When the direct peer is a trusted proxy and X-Forwarded-For is present,
+    the client IP is the LAST entry in the header (the one the trusted proxy
+    appended, which is the address it received the request from).
+
+    When the direct peer is not trusted, its address is used as-is and
+    X-Forwarded-For is ignored.
+    """
     peer_ip = handler.client_address[0]
-    if peer_ip in _PROXY_ADDRESSES:
+    if _is_trusted_proxy(peer_ip):
         xff = handler.headers.get("X-Forwarded-For", "")
         if xff:
-            # Take the first (leftmost) IP, which is the original client.
-            candidate = xff.split(",")[0].strip()
-            if candidate:
-                return candidate
+            entries = [e.strip() for e in xff.split(",")]
+            last = entries[-1]
+            if last:
+                return last
     return peer_ip
 
 
