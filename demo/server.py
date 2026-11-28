@@ -56,6 +56,30 @@ LINK_RUN_TIMEOUT = 60.0  # seconds total for a link run
 ALWAYS_200_BODY = b"This path always returns 200 (demo of COULD NOT VERIFY)."
 GITHUB_URL = "https://github.com/example/three-state-checks"
 
+
+def _load_self_hosts() -> frozenset[str]:
+    """Parse DEMO_SELF_HOSTS into a frozenset of hostnames.
+
+    The env var is a comma-separated list of hostnames.  Default: empty.
+    """
+    raw = os.environ.get("DEMO_SELF_HOSTS", "")
+    hosts: set[str] = set()
+    for entry in raw.split(","):
+        entry = entry.strip().lower()
+        if entry:
+            hosts.add(entry)
+    return frozenset(hosts)
+
+
+def _first_self_host() -> str | None:
+    """Return the first entry from DEMO_SELF_HOSTS, or None if unset."""
+    raw = os.environ.get("DEMO_SELF_HOSTS", "")
+    for entry in raw.split(","):
+        entry = entry.strip()
+        if entry:
+            return entry
+    return None
+
 # Rate limiter: 20 runs per IP per hour (D7).
 _RATE_LIMITER = RateLimiter(max_runs=20, window_seconds=3600)
 
@@ -192,9 +216,16 @@ _PAGE_TEMPLATE = """\
 
 <script>
 function fillExample() {{
-  var host = window.location.host;
+  var selfHost = {self_host_js};
+  var exampleUrl;
+  if (selfHost) {{
+    exampleUrl = 'https://' + selfHost + '/any-page';
+  }} else {{
+    var host = window.location.host;
+    exampleUrl = 'http://' + host + '/always-200/example';
+  }}
   document.getElementById('urls').value =
-    'http://' + host + '/always-200/example\\nhttps://github.com/\\nhttps://github.com/zz-this-page-does-not-exist-3state';
+    exampleUrl + '\\nhttps://github.com/\\nhttps://github.com/zz-this-page-does-not-exist-3state';
 }}
 </script>
 </body>
@@ -223,6 +254,14 @@ def _render_page(
     results_html: str = "",
     prefill_urls: str = "",
 ) -> bytes:
+    first_self_host = _first_self_host()
+    # Produce a JS string literal: "\"hostname\"" or "null".
+    if first_self_host:
+        # Escape any characters that could break a JS string literal.
+        escaped = first_self_host.replace("\\", "\\\\").replace('"', '\\"')
+        self_host_js = f'"{escaped}"'
+    else:
+        self_host_js = "null"
     body = _PAGE_TEMPLATE.format(
         github_url=GITHUB_URL,
         max_links=MAX_LINKS,
@@ -230,6 +269,7 @@ def _render_page(
         max_term_len=MAX_TERM_LEN,
         prefill_urls=html.escape(prefill_urls),
         results_section=results_html,
+        self_host_js=self_host_js,
     )
     return body.encode("utf-8")
 
@@ -314,17 +354,25 @@ def _client_ip(handler: "DemoHandler") -> str:
 # Link-run helper
 # ------------------------------------------------------------------
 
-def _run_linkcheck(urls: list[str]) -> tuple[str, int]:
+def _run_linkcheck(urls: list[str], own_port: int | None = None) -> tuple[str, int]:
     """Run linkcheck on *urls* and return (report_text, exit_code).
 
     Uses the SSRF guard. Total run limited to LINK_RUN_TIMEOUT seconds.
+    When *own_port* is provided, self-host URLs bypass the guard and
+    connect to 127.0.0.1:*own_port* over plain HTTP (D14).
     """
     from apps.linkcheck.linkcheck import make_check_fn, _HostState
     from threestate.report import exit_code as report_exit_code, format_text
     from threestate.runner import run
 
+    self_hosts = _load_self_hosts()
     host_states: dict[str, _HostState] = {}
-    check_fn = make_check_fn(host_states, url_guard=check_url_allowed)
+    check_fn = make_check_fn(
+        host_states,
+        url_guard=check_url_allowed,
+        self_hosts=self_hosts if self_hosts else None,
+        own_port=own_port,
+    )
 
     per_item_timeout = max(1.0, LINK_RUN_TIMEOUT / len(urls))
     result = run(urls, check_fn, timeout=per_item_timeout)
@@ -346,6 +394,12 @@ class DemoHandler(BaseHTTPRequestHandler):
     # ------------------------------------------------------------------
 
     def do_GET(self) -> None:
+        # D14: if the Host header matches a self-host, serve 200 for every path.
+        host_header = self.headers.get("Host", "").split(":")[0].lower()
+        if host_header and host_header in _load_self_hosts():
+            self._serve_always_200()
+            return
+
         path = urllib.parse.urlparse(self.path).path
         if path == "/":
             self._serve_index()
@@ -478,7 +532,8 @@ class DemoHandler(BaseHTTPRequestHandler):
 
         # Run the check (D5).
         try:
-            report_text, code = _run_linkcheck(lines)
+            own_port = self.server.server_address[1]
+            report_text, code = _run_linkcheck(lines, own_port=own_port)
         except Exception:
             body = _error_page("Unexpected error running linkcheck.")
             self._send_html(500, body)

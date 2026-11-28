@@ -12,6 +12,12 @@ control probe), this module:
    so the Host header, SNI, and certificate verification all use the
    correct name, not the raw IP.
 
+D14 (self-host bypass): when the target hostname is in the self_hosts
+set passed to pinned_fetch, the DNS check is skipped entirely and the
+connection goes to 127.0.0.1 on the server's own port over plain HTTP,
+with the Host header kept as the original hostname.  Any URL that uses
+the self-host name but a different port is refused.
+
 Usage::
 
     from demo.pinned_fetch import pinned_fetch, PinnedFetchError
@@ -116,11 +122,18 @@ def _fetch_one(
     url: str,
     ssl_context: ssl.SSLContext,
     extra_headers: dict[str, str] | None = None,
+    self_hosts: frozenset[str] | None = None,
+    own_port: int | None = None,
 ) -> tuple[int, int, str, dict[str, str]]:
     """Fetch *url* once (no redirect following).
 
     Returns (status, body_length, final_url, response_headers).
     Raises PinnedFetchError on guard refusal or network error.
+
+    When *self_hosts* is provided and the URL's hostname is in that set,
+    the DNS check is skipped and the connection goes to 127.0.0.1 on
+    *own_port* over plain HTTP (D14).  A URL using the self-host name but
+    a different port is refused immediately.
     """
     parsed = urllib.parse.urlparse(url)
     scheme = parsed.scheme.lower()
@@ -136,9 +149,6 @@ def _fetch_one(
     else:
         port = 80
 
-    # --- D11: resolve once, check, pin ---
-    pinned_ip = _resolve_and_check(hostname, port)
-
     path = parsed.path or "/"
     if parsed.query:
         path = f"{path}?{parsed.query}"
@@ -146,6 +156,34 @@ def _fetch_one(
     headers = {"Host": parsed.netloc, "User-Agent": "three-state-checks/demo"}
     if extra_headers:
         headers.update(extra_headers)
+
+    # --- D14: self-host bypass ---
+    if self_hosts and hostname in self_hosts:
+        if own_port is None:
+            raise PinnedFetchError("self-host bypass: own_port not configured")
+        # Refuse if the URL targets the self-host name on a different port.
+        # This closes the attack where an adversary crafts a URL like
+        # https://self-host-name:22/... to reach internal services.
+        if port != own_port:
+            raise PinnedFetchError(
+                f"self-host name used with wrong port {port} (own port is {own_port})"
+            )
+        try:
+            conn = _connect_http("127.0.0.1", own_port, REQUEST_TIMEOUT)
+            conn.request("GET", path, headers=headers)
+            resp = conn.getresponse()
+            status = resp.status
+            body = resp.read(MAX_BODY_READ)
+            resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+            conn.close()
+        except PinnedFetchError:
+            raise
+        except Exception as exc:
+            raise PinnedFetchError(f"connection error: {exc}") from exc
+        return status, len(body), url, resp_headers
+
+    # --- D11: resolve once, check, pin ---
+    pinned_ip = _resolve_and_check(hostname, port)
 
     try:
         if scheme == "https":
@@ -170,6 +208,8 @@ def _fetch_one(
 def pinned_fetch(
     url: str,
     extra_headers: dict[str, str] | None = None,
+    self_hosts: frozenset[str] | None = None,
+    own_port: int | None = None,
 ) -> PinnedResponse:
     """Fetch *url*, following redirects, with address pinning on every hop.
 
@@ -178,6 +218,10 @@ def pinned_fetch(
     - checks all addresses against the guard
     - connects to the pinned address
     - keeps Host header and TLS SNI set to the original hostname
+
+    When *self_hosts* is provided and the URL's hostname is in that set,
+    the DNS check is skipped and the connection goes to 127.0.0.1 on
+    *own_port* over plain HTTP, keeping the Host header (D14).
 
     Raises PinnedFetchError if any hop is refused or fails.
     Returns PinnedResponse(status, body_length, final_url) on success.
@@ -188,7 +232,8 @@ def pinned_fetch(
 
     while True:
         status, body_length, final_url, resp_headers = _fetch_one(
-            current_url, ssl_context, extra_headers
+            current_url, ssl_context, extra_headers,
+            self_hosts=self_hosts, own_port=own_port,
         )
 
         if status in _REDIRECT_STATUSES and redirects_left > 0:

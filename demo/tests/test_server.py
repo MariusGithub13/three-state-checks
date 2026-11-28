@@ -570,3 +570,137 @@ class TestTrustedProxies:
             assert _client_ip(handler) == "172.16.0.1"
         finally:
             srv._TRUSTED_PROXY_NETWORKS = old
+
+
+# ------------------------------------------------------------------
+# Task 9: DEMO_SELF_HOSTS tests (D14)
+# ------------------------------------------------------------------
+
+
+class TestSelfHosts:
+    """Tests for D14: DEMO_SELF_HOSTS handling in the server and pinned_fetch."""
+
+    def test_self_host_serves_200_for_every_path(self, demo_server_port):
+        """When Host header matches a self-host, every path gets 200."""
+        import urllib.request
+
+        self_host = "demo.example.com"
+        with patch.dict(os.environ, {"DEMO_SELF_HOSTS": self_host}):
+            url = f"http://127.0.0.1:{demo_server_port}/totally-random-path/xyz"
+            req = urllib.request.Request(url, headers={"Host": self_host})
+            with urllib.request.urlopen(req) as resp:
+                assert resp.status == 200
+
+    def test_self_host_serves_200_for_nonsense_path(self, demo_server_port):
+        """The nonsense control path also gets 200 from a self-host."""
+        import urllib.request
+
+        self_host = "demo.example.com"
+        with patch.dict(os.environ, {"DEMO_SELF_HOSTS": self_host}):
+            nonsense = f"http://127.0.0.1:{demo_server_port}/zxqvbmnpwrst12345678901234"
+            req = urllib.request.Request(nonsense, headers={"Host": self_host})
+            with urllib.request.urlopen(req) as resp:
+                assert resp.status == 200
+
+    def test_self_host_link_check_gives_could_not_verify(self, demo_server_port):
+        """Submitting a self-host URL to /links must give COULD NOT VERIFY.
+
+        The control probe returns 200 (self-host answers 200 to everything),
+        so the host is UNTRUSTWORTHY -> COULD NOT VERIFY with reason
+        "host answers 200 to nonsense".
+        """
+        import demo.server as server_mod
+        from demo.limits import RateLimiter
+
+        self_host = "demo.example.com"
+        url = f"http://{self_host}:{demo_server_port}/any-page"
+        old_limiter = server_mod._RATE_LIMITER
+        server_mod._RATE_LIMITER = RateLimiter(max_runs=20, window_seconds=3600)
+        try:
+            with patch.dict(os.environ, {"DEMO_SELF_HOSTS": self_host}):
+                status, body = _post_form(demo_server_port, "/links", {"urls": url})
+        finally:
+            server_mod._RATE_LIMITER = old_limiter
+        assert status == 200
+        body_text = body.decode("utf-8", errors="replace")
+        assert "COULD NOT VERIFY" in body_text or "COULD_NOT_VERIFY" in body_text
+        assert 'class="verdict-ok"' not in body_text
+
+    def test_non_self_host_uses_guard(self, demo_server_port):
+        """A host not in DEMO_SELF_HOSTS still goes through the full SSRF guard."""
+        import demo.server as server_mod
+        from demo.limits import RateLimiter
+
+        old_limiter = server_mod._RATE_LIMITER
+        server_mod._RATE_LIMITER = RateLimiter(max_runs=20, window_seconds=3600)
+        try:
+            with patch.dict(os.environ, {"DEMO_SELF_HOSTS": "demo.example.com"}):
+                status, body = _post_form(
+                    demo_server_port, "/links", {"urls": "http://10.0.0.1/secret"}
+                )
+        finally:
+            server_mod._RATE_LIMITER = old_limiter
+        assert status == 200
+        body_text = body.decode("utf-8", errors="replace")
+        assert "COULD NOT VERIFY" in body_text or "COULD_NOT_VERIFY" in body_text
+        assert 'class="verdict-ok"' not in body_text
+
+    def test_self_host_name_wrong_port_refused(self):
+        """A URL with the self-host name but a different port must be refused."""
+        from demo.pinned_fetch import PinnedFetchError, pinned_fetch
+
+        self_host = "demo.example.com"
+        own_port = 8080
+        attacker_port = 22  # Different from own_port.
+
+        with pytest.raises(PinnedFetchError) as exc_info:
+            pinned_fetch(
+                f"http://{self_host}:{attacker_port}/",
+                self_hosts=frozenset([self_host]),
+                own_port=own_port,
+            )
+        reason = str(exc_info.value).lower()
+        assert "port" in reason or "wrong" in reason
+
+    def test_self_host_correct_port_connects_to_loopback(self):
+        """A self-host URL on the correct port connects to 127.0.0.1, not DNS."""
+        from demo.pinned_fetch import PinnedFetchError, pinned_fetch
+
+        self_host = "demo.example.com"
+        own_port = 8080
+
+        connect_calls: list[str] = []
+
+        def mock_create_connection(address, *args, **kwargs):
+            connect_calls.append(address[0])
+            raise ConnectionRefusedError("mock: recording target only")
+
+        with patch("socket.create_connection", side_effect=mock_create_connection):
+            with pytest.raises(PinnedFetchError):
+                pinned_fetch(
+                    f"http://{self_host}:{own_port}/path",
+                    self_hosts=frozenset([self_host]),
+                    own_port=own_port,
+                )
+
+        assert connect_calls, "create_connection was not called"
+        assert connect_calls[0] == "127.0.0.1", (
+            f"Expected connection to 127.0.0.1 for self-host, got {connect_calls[0]!r}"
+        )
+
+    def test_no_self_hosts_js_uses_null(self, demo_server_port):
+        """Without DEMO_SELF_HOSTS, the page JS sets selfHost to null."""
+        env = {k: v for k, v in os.environ.items() if k != "DEMO_SELF_HOSTS"}
+        with patch.dict(os.environ, env, clear=True):
+            status, body, _ = _get(demo_server_port, "/")
+        assert status == 200
+        body_text = body.decode("utf-8", errors="replace")
+        assert "selfHost = null" in body_text
+
+    def test_self_hosts_env_sets_js_variable(self, demo_server_port):
+        """With DEMO_SELF_HOSTS set, the page JS contains the self-host name."""
+        with patch.dict(os.environ, {"DEMO_SELF_HOSTS": "demo.example.com"}):
+            status, body, _ = _get(demo_server_port, "/")
+        assert status == 200
+        body_text = body.decode("utf-8", errors="replace")
+        assert "demo.example.com" in body_text

@@ -55,6 +55,27 @@ Example:
 DEMO_BLOCKED_IPS=203.0.113.5,203.0.113.0/24
 ```
 
+**`DEMO_SELF_HOSTS`**
+
+Comma-separated list of hostnames that the server treats as its own public address (D14). Two things happen when this is set.
+
+First, any request whose `Host` header matches a listed hostname gets a 200 response for every path, including nonsense paths. This lets the link checker's control probe work correctly on the demo's own address: the control probe returns 200, so the host is correctly classified as "answers 200 to nonsense", and the result is COULD NOT VERIFY rather than OK.
+
+Second, the link checker bypasses DNS for URLs whose hostname is in the list and connects directly to `127.0.0.1` on the server's own port over plain HTTP, keeping the original Host header. This avoids the problem where the server's own public IP is blocked by `DEMO_BLOCKED_IPS`.
+
+A URL that uses a listed hostname but a different port is refused immediately.
+
+The "fill example links" button uses `https://<first entry>/any-page` as the example URL instead of the `/always-200/` route when this variable is set.
+
+Default: empty (self-host bypass disabled).
+
+Example for a server reachable as `demo.example.com`:
+
+```
+DEMO_SELF_HOSTS=demo.example.com
+DEMO_BLOCKED_IPS=203.0.113.5
+```
+
 ## Ports
 
 The server listens on `0.0.0.0:8080` by default.

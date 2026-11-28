@@ -124,16 +124,22 @@ def _fetch(
         return _ERROR_RESPONSE
 
 
-def _pinned_fetch(url: str) -> _Response:
+def _pinned_fetch(
+    url: str,
+    self_hosts: frozenset[str] | None = None,
+    own_port: int | None = None,
+) -> _Response:
     """Fetch *url* using the DNS-pinning guarded fetch (D11).
 
     Resolves once per hop, checks addresses, connects to the pinned IP.
+    When *self_hosts* is provided and the URL hostname is in that set,
+    the connection goes to 127.0.0.1:*own_port* without a DNS check (D14).
     Never raises; network/guard errors become _ERROR_RESPONSE.
     """
     try:
         from demo.pinned_fetch import pinned_fetch, PinnedFetchError
 
-        resp = pinned_fetch(url)
+        resp = pinned_fetch(url, self_hosts=self_hosts, own_port=own_port)
         return _Response(
             status=resp.status,
             body_length=resp.body_length,
@@ -168,11 +174,18 @@ def _host(url: str) -> str:
 class _HostState:
     """Tracks the control verdict and last-request time for one host."""
 
-    def __init__(self, url_guard: Callable[[str], str | None] | None = None) -> None:
+    def __init__(
+        self,
+        url_guard: Callable[[str], str | None] | None = None,
+        self_hosts: frozenset[str] | None = None,
+        own_port: int | None = None,
+    ) -> None:
         self._control_verdict: ControlVerdict | None = None
         self._control_response: _Response | None = None
         self._last_request_time: float = 0.0
         self._url_guard = url_guard
+        self._self_hosts = self_hosts
+        self._own_port = own_port
         # When a guard is active, use pinned fetch (D11) instead of plain urllib.
         self._use_pinned = url_guard is not None
 
@@ -186,7 +199,7 @@ class _HostState:
         """Fetch *url*, honouring the polite delay for this host."""
         self._polite_wait()
         if self._use_pinned:
-            return _pinned_fetch(url)
+            return _pinned_fetch(url, self_hosts=self._self_hosts, own_port=self._own_port)
         return _fetch(url, url_guard=self._url_guard)
 
     def control_verdict(self, sample_url: str) -> ControlVerdict:
@@ -202,7 +215,9 @@ class _HostState:
                 return self._control_verdict
         self._polite_wait()
         if self._use_pinned:
-            control_resp = _pinned_fetch(nonsense)
+            control_resp = _pinned_fetch(
+                nonsense, self_hosts=self._self_hosts, own_port=self._own_port
+            )
         else:
             control_resp = _fetch(nonsense, url_guard=self._url_guard)
         # We pass a fake "real" probe that always looks like a 200 OK; the
@@ -241,6 +256,8 @@ def parse_urls(path: str) -> list[str]:
 def make_check_fn(
     host_states: dict[str, _HostState],
     url_guard: Callable[[str], str | None] | None = None,
+    self_hosts: frozenset[str] | None = None,
+    own_port: int | None = None,
 ) -> Callable[[str], Item]:
     """Return a check_fn that closes over *host_states* for caching.
 
@@ -255,6 +272,12 @@ def make_check_fn(
         real fetch, and would be called on any redirect target if redirect
         logic is extended in future.  A refused URL is returned as
         COULD_NOT_VERIFY with the guard's reason.
+    self_hosts:
+        Optional frozenset of hostnames that the demo server considers its
+        own (D14).  Requests to these hosts bypass the DNS guard and connect
+        to 127.0.0.1:*own_port* over plain HTTP.
+    own_port:
+        The port the demo server listens on, used with *self_hosts*.
     """
 
     def check_url(url: str) -> Item:
@@ -270,7 +293,11 @@ def make_check_fn(
 
         h = _host(url)
         if h not in host_states:
-            host_states[h] = _HostState(url_guard=url_guard)
+            host_states[h] = _HostState(
+                url_guard=url_guard,
+                self_hosts=self_hosts,
+                own_port=own_port,
+            )
         state = host_states[h]
 
         # Ensure we have a control verdict before fetching the real URL.
