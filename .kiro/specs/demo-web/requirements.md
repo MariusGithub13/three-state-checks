@@ -31,3 +31,9 @@ THE SYSTEM SHALL use body text of at least 16px, contrast of at least 4.5:1 for 
 
 ## D10. Container
 THE SYSTEM SHALL ship a `demo/Dockerfile` (python slim base, non-root user, `pip install -r requirements.txt`, port 8080) and a `demo/README.md` with the run command.
+
+## D11. Connect only to the address that was checked (review finding, 28.11)
+THE SYSTEM SHALL resolve a host once per request hop, check every resolved address (D4), and then CONNECT TO THAT SAME CHECKED ADDRESS (keeping the original Host header and TLS server name), so a DNS answer that changes between check and connect (DNS rebinding) cannot reach a forbidden address. This applies to the first request, every redirect hop and the nonsense control.
+
+## D12. Extra forbidden addresses (review finding, 28.11)
+THE SYSTEM SHALL also refuse: IPv4-mapped IPv6 addresses whose IPv4 part is forbidden (for example `::ffff:127.0.0.1`), the shared address space 100.64.0.0/10, and every address listed in the environment variable `DEMO_BLOCKED_IPS` (comma-separated; the server it runs on sets its own public addresses there). A refused hop is COULD NOT VERIFY with the reason "address not allowed in the demo".
