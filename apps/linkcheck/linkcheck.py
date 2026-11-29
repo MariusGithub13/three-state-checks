@@ -26,7 +26,7 @@ from typing import Callable
 
 from threestate.control import ControlVerdict, evaluate
 from threestate.report import exit_code, print_report
-from threestate.result import Item, State
+from threestate.result import Item, Result, State
 from threestate.runner import run
 
 # ------------------------------------------------------------------
@@ -397,6 +397,22 @@ def make_check_fn(
         return Item(id=url, state=State.PROBLEM, detail=detail)
 
     return check_url
+
+
+def check_urls(
+    urls: list[str],
+    url_guard: Callable[[str], str | None] | None = None,
+    item_timeout: float = REQUEST_TIMEOUT * 3,
+) -> Result:
+    """Check *urls* with a fresh per-host cache and return one Result.
+
+    Public entry point for callers other than the CLI (the MCP server).
+    *url_guard* is passed to make_check_fn unchanged; when given, every
+    URL, control probe and redirect hop goes through it.
+    """
+    host_states: dict[str, _HostState] = {}
+    check_fn = make_check_fn(host_states, url_guard=url_guard)
+    return run(urls, check_fn, timeout=item_timeout)
 
 
 # ------------------------------------------------------------------
