@@ -32,6 +32,9 @@ Compared with vibe coding: the requirements are the test plan. Each task names t
 ## Agent hooks
 `.kiro/hooks/tests-on-save.json` runs the full suite whenever a Python file is saved in the IDE. In the headless CLI runs there is no save event, so each brief told Kiro to run the suite itself until green, and it did, every run.
 
+## MCP
+The last spec (`.kiro/specs/mcp-server`) asked Kiro to expose both checks as MCP tools, standard library only. Kiro wrote the stdio server, the two tool handlers and 39 tests that drive the server as a subprocess, and added one small public function to the link checker instead of copying its logic. `.kiro/settings/mcp.json` registers the server, so Kiro itself can call `check_pdf` and `check_links` in this workspace. The rule survives the trip: COULD NOT VERIFY is returned with `isError: true`.
+
 ## Review findings went back into the spec, not into hand edits
 The hosted demo runs on a real server next to other services, so I reviewed it as an attacker would and wrote each finding as a new requirement for Kiro to implement:
 - D11: connect only to the address that passed the check, so a DNS answer that changes between check and connect cannot reach an internal address (DNS rebinding).
@@ -41,4 +44,4 @@ The hosted demo runs on a real server next to other services, so I reviewed it a
 Kiro's code was kept as written. Outside the code, the review rebuilt the Python environment after a server move (Kiro had patched `sys.path` to reach the old one; the patch was removed) and reset the commit author to the maintainer.
 
 ## Numbers
-280 tests, all green, in about 12 seconds. Core: standard library only. Apps: `apps/linkcheck`, `apps/pdfcheck` (pypdf). Hosted demo: https://threestate.devaland.com
+319 tests, all green, in about 14 seconds. Core: standard library only. Apps: `apps/linkcheck`, `apps/pdfcheck` (pypdf), plus `mcp_server/` (MCP tools for both). Hosted demo: https://threestate.devaland.com

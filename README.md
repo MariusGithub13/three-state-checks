@@ -20,6 +20,8 @@ The core enforces the rule in code, not by convention: a result whose `examined`
 - **`apps/linkcheck/`**: checks a list of URLs. Before trusting a host, it asks for a nonsense path on that host. A host that answers 200 to nonsense proves nothing, so its 200s become COULD NOT VERIFY. See [apps/linkcheck/README.md](apps/linkcheck/README.md) for real runs of every verdict.
 - **`apps/pdfcheck/`**: searches a PDF for a term. Pages with no text layer (scans) are counted as unread, so "not found" with unread pages is COULD NOT VERIFY, never OK. Uses `pypdf`. See [apps/pdfcheck/README.md](apps/pdfcheck/README.md) for real runs of every verdict.
 
+- **`mcp_server/`**: both checks as MCP tools (`check_pdf`, `check_links`) for any MCP client, Kiro included (`.kiro/settings/mcp.json`). Standard library only, stdio. An answer that could not be verified comes back with `isError: true`, so an agent cannot read it as a clean "not present". See [mcp_server/README.md](mcp_server/README.md) for a real exchange per verdict.
+
 Each app is one function that yields per-item outcomes. Counting, precedence and the verdict line come from the core.
 
 ## Quick start
@@ -30,6 +32,7 @@ python3 -m venv .venv
 .venv/bin/python -m pytest -q
 .venv/bin/python -m apps.linkcheck URLS.txt
 .venv/bin/python -m apps.pdfcheck FILE.pdf "contract value"
+.venv/bin/python -m mcp_server   # MCP server on stdio
 ```
 
 The test suite runs offline: the link checker is tested against local test servers started inside the tests, and the PDF tests generate their own files.
